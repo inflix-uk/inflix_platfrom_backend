@@ -8,7 +8,8 @@
 const mongoose = require('mongoose');
 
 const mockInsertOne = jest.fn().mockResolvedValue({ insertedId: new mongoose.Types.ObjectId() });
-const mockCollection = jest.fn().mockReturnValue({ insertOne: mockInsertOne });
+const mockUpdateOne = jest.fn().mockResolvedValue({});
+const mockCollection = jest.fn().mockReturnValue({ insertOne: mockInsertOne, updateOne: mockUpdateOne });
 const mockConn = {
     collection: mockCollection,
     models: {},
@@ -37,7 +38,13 @@ jest.mock('../src/models/Tenant', () => ({
     }
 }));
 jest.mock('../src/models/TenantSubscription', () => ({
-    findOneAndUpdate: jest.fn().mockResolvedValue({})
+    findOneAndUpdate: jest.fn().mockResolvedValue({}),
+    findOne: jest.fn().mockReturnValue({ lean: () => Promise.resolve({ tenantId: 'acme', planKey: 'starter', overrides: { features: {}, limits: {} } }) })
+}));
+jest.mock('../src/seeders/seedTenantRbac', () => ({ seedTenantRbac: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../src/services/entitlementsService', () => ({
+    ...jest.requireActual('../src/services/entitlementsService'),
+    getEntitlements: jest.fn().mockResolvedValue({ planKey: 'starter', enabledFeatures: { repairs: true }, limits: { maxUsers: 3 } })
 }));
 jest.mock('../src/services/tenantConnection', () => ({
     getTenantConnection: jest.fn(() => mockConn),
@@ -184,5 +191,35 @@ describe('POST /api/platform/tenants (createTenant)', () => {
         expect(inserted).toHaveProperty('createdAtUtc');
         expect(typeof inserted.tenantId).toBe('string');
         expect(inserted.createdAtUtc).toBeInstanceOf(Date);
+    });
+
+    it('rejects reserved subdomains', async () => {
+        const req = { body: validBody({ tenantSubdomain: 'posbackendapi' }) };
+        const res = mockRes();
+        await createTenant(req, res);
+        expect(res.status).toHaveBeenCalledWith(400);
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('reserved') }));
+        expect(Tenant.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects a weak first-admin password before creating anything', async () => {
+        const req = { body: validBody({ createFirstAdmin: true, firstAdmin: { email: 'a@acme.com', password: 'short' } }) };
+        const res = mockRes();
+        await createTenant(req, res);
+        expect(res.status).toHaveBeenCalledWith(400);
+        expect(Tenant.create).not.toHaveBeenCalled();
+        expect(mockInsertOne).not.toHaveBeenCalled();
+    });
+
+    it('writes plan, effective features and billing into the tenant DB on create', async () => {
+        const req = { body: validBody() };
+        const res = mockRes();
+        await createTenant(req, res);
+        expect(res.status).toHaveBeenCalledWith(201);
+        const names = mockCollection.mock.calls.map((c) => c[0]);
+        expect(names).toEqual(expect.arrayContaining(['__init', 'billing', 'subscription']));
+        const subCall = mockUpdateOne.mock.calls.find((c) => c[1].$set && c[1].$set.effective);
+        expect(subCall[1].$set.effective.enabledFeatures).toEqual({ repairs: true });
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ loginUrl: 'https://acme.inflix.uk' }) }));
     });
 });

@@ -43,12 +43,78 @@ function getTenantRoleModel(tenantId) {
     return conn.model('Role', tenantRoleSchema);
 }
 
+/** Hostnames under the tenant domain that are infrastructure, never shops.
+ *  Keep in sync with RESERVED in pos_inflix_backend/src/middleware/tenantResolver.js. */
+const RESERVED_SUBDOMAINS = new Set([
+    'api', 'www', 'admin', 'platform', 'platformapi', 'platform-api', 'console', 'app',
+    'mail', 'smtp', 'ftp', 'cdn', 'static', 'assets', 'posbackendapi', 'backend', 'status',
+    'docs', 'help', 'support', 'billing', 'dashboard', 'coolify', 'traefik', 'default',
+    ...String(process.env.RESERVED_SUBDOMAINS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)
+]);
+
+/** Copy billing fields into the tenant DB so the POS can show them without calling the platform. */
+async function syncBillingToTenantDb(tenant) {
+    const tenantConn = getTenantConnection(tenant.tenantId);
+    if (!tenantConn) return;
+    await tenantConn.collection('billing').updateOne(
+        { tenantId: tenant.tenantId },
+        {
+            $set: {
+                tenantId: tenant.tenantId,
+                billingEmail: tenant.billingEmail,
+                billingAmount: tenant.billingAmount,
+                billingCycle: tenant.billingCycle,
+                currency: tenant.currency,
+                status: tenant.status,
+                updatedAtUtc: new Date()
+            }
+        },
+        { upsert: true }
+    );
+}
+
+/** Copy the subscription + effective entitlements into the tenant DB (what the POS reads for feature gates). */
+async function syncSubscriptionToTenantDb(tenantId, sub, entitlements) {
+    const tenantConn = getTenantConnection(tenantId);
+    if (!tenantConn) return;
+    await tenantConn.collection('subscription').updateOne(
+        { tenantId },
+        {
+            $set: {
+                tenantId,
+                subscriptionType: sub.subscriptionType || 'plan',
+                planKey: sub.planKey,
+                startDate: sub.startDate,
+                expireDate: sub.expireDate,
+                overrides: { features: mapToObject(sub.overrides && sub.overrides.features), limits: mapToObject(sub.overrides && sub.overrides.limits) },
+                effective: {
+                    enabledFeatures: entitlements.enabledFeatures,
+                    limits: entitlements.limits
+                },
+                updatedAtUtc: new Date()
+            }
+        },
+        { upsert: true }
+    );
+}
+
+/** Why a subdomain can't be used, or null if it can. */
+async function subdomainProblem(subdomain) {
+    if (!subdomain) return 'tenantSubdomain is required';
+    if (!Tenant.validateSubdomainFormat(subdomain)) {
+        return 'Subdomain must be 3–30 characters, lowercase letters, numbers, and hyphens only (cannot start or end with hyphen)';
+    }
+    if (RESERVED_SUBDOMAINS.has(subdomain)) return 'That subdomain is reserved';
+    const existing = await Tenant.findOne({ $or: [{ tenantSubdomain: subdomain }, { tenantId: subdomain }] }, 'tenantId').lean();
+    if (existing) return 'That subdomain is already in use';
+    return null;
+}
+
 /** Check if subdomain (= tenantId) is available */
 exports.checkSubdomain = asyncHandler(async (req, res) => {
     const subdomain = (req.params.subdomain || '').trim().toLowerCase();
-    if (!subdomain) return res.json({ success: true, available: false, message: 'Subdomain is required' });
-    const existing = await Tenant.findOne({ tenantId: subdomain }).select('tenantId').lean();
-    res.json({ success: true, available: !existing });
+    const problem = await subdomainProblem(subdomain);
+    res.json({ success: true, available: !problem, message: problem || undefined });
 });
 
 /** List tenants */
@@ -114,20 +180,10 @@ exports.createTenant = asyncHandler(async (req, res) => {
         return res.status(400).json({ success: false, message: 'dbName must not be sent; it is derived from tenantId' });
     }
 
-    const rawSubdomain = (body.tenantSubdomain ?? '').toString().trim().toLowerCase();
-    if (!rawSubdomain) {
-        return res.status(400).json({ success: false, message: 'tenantSubdomain is required' });
-    }
-    if (!Tenant.validateSubdomainFormat(rawSubdomain)) {
-        return res.status(400).json({
-            success: false,
-            message: 'Subdomain must be 3–30 characters, lowercase letters, numbers, and hyphens only (cannot start or end with hyphen)'
-        });
-    }
-    const tenantSubdomain = rawSubdomain;
-    const existingBySubdomain = await Tenant.findOne({ tenantSubdomain }).lean();
-    if (existingBySubdomain) {
-        return res.status(400).json({ success: false, message: 'That subdomain is already in use' });
+    const tenantSubdomain = (body.tenantSubdomain ?? '').toString().trim().toLowerCase();
+    const problem = await subdomainProblem(tenantSubdomain);
+    if (problem) {
+        return res.status(400).json({ success: false, message: problem });
     }
 
     const displayName = (name || companyName || '').trim() || 'New Tenant';
@@ -137,17 +193,26 @@ exports.createTenant = asyncHandler(async (req, res) => {
         ? String(body.tenantUrl).trim()
         : `https://${tenantSubdomain}.${config.tenantUrlDomain || 'inflix.uk'}`;
 
-    // tenantId = subdomain → DB name becomes tenant_{subdomain}
+    // tenantId = subdomain → DB name becomes tenant_{subdomain} (the POS resolves the shop from the subdomain)
     const tenantId = tenantSubdomain;
-    const existingById = await Tenant.findOne({ tenantId }).lean();
-    if (existingById) {
-        return res.status(400).json({ success: false, message: 'That tenantId is already in use' });
+
+    // Validate the first admin BEFORE creating anything, so a bad password can't leave a half-made tenant.
+    const wantFirstAdmin = Boolean(createFirstAdminFlag) || (typeof body.createFirstAdmin === 'object' && body.createFirstAdmin && body.createFirstAdmin.email && body.createFirstAdmin.password);
+    const firstAdmin = firstAdminBody || (typeof body.createFirstAdmin === 'object' ? body.createFirstAdmin : null);
+    if (wantFirstAdmin) {
+        if (!firstAdmin || !(firstAdmin.email && firstAdmin.password)) {
+            return res.status(400).json({ success: false, message: 'When createFirstAdmin is true, firstAdmin with email and password is required' });
+        }
+        const pwdCheck = validatePassword(firstAdmin.password);
+        if (!pwdCheck.valid) {
+            return res.status(400).json({ success: false, message: pwdCheck.message });
+        }
     }
 
     const contactEmailVal = (contactEmail ?? email ?? '').toString().trim().toLowerCase();
     const contactPhoneVal = (contactPhone ?? phone ?? '').toString().trim();
 
-    await Tenant.create({
+    const tenantFields = {
         tenantId,
         tenantSubdomain,
         tenantUrl,
@@ -161,7 +226,8 @@ exports.createTenant = asyncHandler(async (req, res) => {
         billingCycle: billingCycle === 'yearly' ? 'yearly' : 'monthly',
         currency: (currency || 'GBP').trim() || 'GBP',
         status: 'active'
-    });
+    };
+    await Tenant.create(tenantFields);
 
     const now = new Date();
     await TenantSubscription.findOneAndUpdate(
@@ -178,18 +244,15 @@ exports.createTenant = asyncHandler(async (req, res) => {
     // so platform admins can allot any permission to this tenant immediately.
     await seedTenantRbac(conn);
 
-    const wantFirstAdmin = Boolean(createFirstAdminFlag) || (typeof body.createFirstAdmin === 'object' && body.createFirstAdmin && body.createFirstAdmin.email && body.createFirstAdmin.password);
-    const firstAdmin = firstAdminBody || (typeof body.createFirstAdmin === 'object' ? body.createFirstAdmin : null);
+    // Give the POS its plan, feature gates and billing from day one (same data the
+    // platform writes on later edits), so the shop works on first login.
+    const createdSub = await TenantSubscription.findOne({ tenantId }).lean();
+    const initialEntitlements = await entitlementsService.getEntitlements(tenantId);
+    await syncBillingToTenantDb(tenantFields);
+    await syncSubscriptionToTenantDb(tenantId, createdSub || { planKey, startDate: now, overrides: {} }, initialEntitlements);
 
     let createdFirstAdmin = false;
     if (wantFirstAdmin) {
-        if (!firstAdmin || !(firstAdmin.email && firstAdmin.password)) {
-            return res.status(400).json({ success: false, message: 'When createFirstAdmin is true, firstAdmin with email and password is required' });
-        }
-        const pwdCheck = validatePassword(firstAdmin.password);
-        if (!pwdCheck.valid) {
-            return res.status(400).json({ success: false, message: pwdCheck.message });
-        }
         const User = getTenantUserModel(tenantId);
         const Role = getTenantRoleModel(tenantId);
         const normalizedEmail = (firstAdmin.email || '').toLowerCase().trim();
@@ -233,7 +296,9 @@ exports.createTenant = asyncHandler(async (req, res) => {
             tenantDbName,
             status: 'active',
             planKey,
-            createdFirstAdmin
+            createdFirstAdmin,
+            firstAdminEmail: createdFirstAdmin ? (firstAdmin.email || '').toLowerCase().trim() : null,
+            loginUrl: tenantUrl
         }
     });
 });
