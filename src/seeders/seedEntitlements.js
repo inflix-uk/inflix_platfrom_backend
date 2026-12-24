@@ -3,6 +3,7 @@ const connectDB = require('../config/db');
 const FeatureCatalog = require('../models/FeatureCatalog');
 const LimitCatalog = require('../models/LimitCatalog');
 const PlanCatalog = require('../models/PlanCatalog');
+const { SINGLE_PLAN } = require('../config/plans');
 
 const FEATURES = [
     { key: 'repairs', name: 'Repair Management', description: 'Repair tickets and workflow', category: 'Core', defaultEnabled: true, isActive: true },
@@ -22,11 +23,8 @@ const LIMITS = [
     { key: 'maxRepairsPerMonth', name: 'Max Repairs Per Month', description: 'Maximum repairs per calendar month', unit: 'count/month', defaultValue: 100, isActive: true }
 ];
 
-const PLANS = [
-    { planKey: 'starter', name: 'Starter', description: 'For small teams', priceMetadata: { monthly: 29, currency: 'GBP' }, features: { repairs: true, reports: true, inventory: true, printing: true, stock_transfer: false, stock_adjustment: true, audit: true, sales: true, invoices: false }, limits: { maxUsers: 3, maxLocations: 2, maxRepairsPerMonth: 50 }, isActive: true },
-    { planKey: 'pro', name: 'Pro', description: 'For growing businesses', priceMetadata: { monthly: 79, currency: 'GBP' }, features: { repairs: true, reports: true, inventory: true, printing: true, stock_transfer: true, stock_adjustment: true, audit: true, sales: true, invoices: false }, limits: { maxUsers: 15, maxLocations: 10, maxRepairsPerMonth: 500 }, isActive: true },
-    { planKey: 'enterprise', name: 'Enterprise', description: 'Unlimited', priceMetadata: { monthly: 199, currency: 'GBP' }, features: { repairs: true, reports: true, inventory: true, printing: true, stock_transfer: true, stock_adjustment: true, audit: true, sales: true, invoices: false }, limits: { maxUsers: null, maxLocations: null, maxRepairsPerMonth: null }, isActive: true }
-];
+// The old starter, pro and enterprise plans are left alone: see switchToSinglePlan.js.
+const PLANS = [SINGLE_PLAN];
 
 async function run() {
     await connectDB();

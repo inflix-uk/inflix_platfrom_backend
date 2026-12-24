@@ -41,6 +41,14 @@ jest.mock('../src/models/TenantSubscription', () => ({
     findOneAndUpdate: jest.fn().mockResolvedValue({}),
     findOne: jest.fn().mockReturnValue({ lean: () => Promise.resolve({ tenantId: 'acme', planKey: 'starter', overrides: { features: {}, limits: {} } }) })
 }));
+jest.mock('../src/models/PlanCatalog', () => ({
+    findOne: jest.fn(({ planKey }) => ({
+        lean: () => Promise.resolve({
+            pro: { planKey: 'pro', priceMetadata: { monthly: 79 } },
+            epospilot: require('../src/config/plans').SINGLE_PLAN
+        }[planKey] || null)
+    }))
+}));
 jest.mock('../src/seeders/seedTenantRbac', () => ({ seedTenantRbac: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../src/services/entitlementsService', () => ({
     ...jest.requireActual('../src/services/entitlementsService'),
@@ -55,6 +63,7 @@ jest.mock('../src/services/activityLogService', () => ({
 }));
 
 const Tenant = require('../src/models/Tenant');
+const TenantSubscription = require('../src/models/TenantSubscription');
 const { createTenant } = require('../src/controllers/platformTenantsController');
 
 function mockRes() {
@@ -131,7 +140,7 @@ describe('POST /api/platform/tenants (createTenant)', () => {
     });
 
     it('creates tenant and returns tenantId, tenantDbName, tenantUrl, status, planKey, createdFirstAdmin', async () => {
-        const req = { body: validBody({ name: 'Acme Ltd', companyName: 'Acme', planKey: 'starter' }) };
+        const req = { body: validBody({ name: 'Acme Ltd', companyName: 'Acme' }) };
         const res = mockRes();
         await createTenant(req, res);
         expect(res.status).toHaveBeenCalledWith(201);
@@ -145,7 +154,7 @@ describe('POST /api/platform/tenants (createTenant)', () => {
                     tenantUrl: 'https://acme.inflix.uk',
                     tenantDbName: expect.stringMatching(/^tenant_/),
                     status: 'active',
-                    planKey: 'starter',
+                    planKey: 'epospilot',
                     createdFirstAdmin: false
                 })
             })
@@ -167,7 +176,7 @@ describe('POST /api/platform/tenants (createTenant)', () => {
         );
     });
 
-    it('uses planKey from body and defaults to starter', async () => {
+    it('uses planKey from body', async () => {
         const req = { body: validBody({ planKey: 'pro' }) };
         const res = mockRes();
         await createTenant(req, res);
@@ -177,6 +186,37 @@ describe('POST /api/platform/tenants (createTenant)', () => {
                 data: expect.objectContaining({ planKey: 'pro' })
             })
         );
+    });
+
+    it('rejects a plan that new shops cannot choose, before creating anything', async () => {
+        const res = mockRes();
+        await createTenant({ body: validBody({ planKey: 'starter' }) }, res);
+        expect(res.status).toHaveBeenCalledWith(400);
+        expect(Tenant.create).not.toHaveBeenCalled();
+    });
+
+    it('charges for each location and allows that many', async () => {
+        const res = mockRes();
+        await createTenant({ body: validBody({ locations: 3, billingCycle: 'yearly' }) }, res);
+        expect(res.status).toHaveBeenCalledWith(201);
+        expect(Tenant.create).toHaveBeenCalledWith(expect.objectContaining({ billingAmount: 1587.6, billingCycle: 'yearly' }));
+        expect(TenantSubscription.findOneAndUpdate.mock.calls[0][1].$set.overrides.limits).toEqual({ maxLocations: 3 });
+    });
+
+    it('charges for one location when none is sent, and keeps a custom price', async () => {
+        await createTenant({ body: validBody() }, mockRes());
+        expect(Tenant.create).toHaveBeenLastCalledWith(expect.objectContaining({ billingAmount: 49 }));
+        await createTenant({ body: validBody({ locations: 2, billingAmount: 80 }) }, mockRes());
+        expect(Tenant.create).toHaveBeenLastCalledWith(expect.objectContaining({ billingAmount: 80 }));
+    });
+
+    it('rejects a bad number of locations', async () => {
+        for (const locations of [0, 1.5, '2', 501]) {
+            const res = mockRes();
+            await createTenant({ body: validBody({ locations }) }, res);
+            expect(res.status).toHaveBeenCalledWith(400);
+        }
+        expect(Tenant.create).not.toHaveBeenCalled();
     });
 
     it('inserts __init doc in tenant DB (initializes tenant database)', async () => {

@@ -50,7 +50,8 @@ async function getEntitlements(tenantId) {
         LimitCatalog.find({ isActive: true }).select('key defaultValue').lean()
     ]);
     const planKey = subscription?.planKey || 'starter';
-    const planDoc = await PlanCatalog.findOne({ planKey, isActive: true }).lean();
+    // isActive only decides whether new shops can choose a plan. Shops already on it keep it.
+    const planDoc = await PlanCatalog.findOne({ planKey }).lean();
     const planFeatures = mapToObject(planDoc?.features);
     const planLimits = mapToObject(planDoc?.limits);
     const overrideFeatures = mapToObject(subscription?.overrides?.features);
