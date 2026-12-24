@@ -8,6 +8,7 @@
     "dev": "npx nodemon src/server.js",
     "test": "jest",
     "seed:entitlements": "node src/seeders/seedEntitlements.js",
+    "plans:single": "node src/seeders/switchToSinglePlan.js",
     "seed:platform-admin": "node src/seeders/seedPlatformAdmin.js"
   },
   "dependencies": {

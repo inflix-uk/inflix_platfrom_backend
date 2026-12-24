@@ -3,6 +3,8 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 const Tenant = require('../models/Tenant');
 const TenantSubscription = require('../models/TenantSubscription');
+const PlanCatalog = require('../models/PlanCatalog');
+const { DEFAULT_PLAN_KEY } = require('../config/plans');
 const mongoose = require('mongoose');
 const entitlementsService = require('../services/entitlementsService');
 const asyncHandler = require('../middleware/asyncHandler');
@@ -172,6 +174,7 @@ exports.createTenant = asyncHandler(async (req, res) => {
         billingCycle,
         currency,
         planKey: bodyPlanKey,
+        locations,
         createFirstAdmin: createFirstAdminFlag,
         firstAdmin: firstAdminBody
     } = body;
@@ -187,7 +190,21 @@ exports.createTenant = asyncHandler(async (req, res) => {
     }
 
     const displayName = (name || companyName || '').trim() || 'New Tenant';
-    const planKey = (bodyPlanKey && String(bodyPlanKey).trim()) ? String(bodyPlanKey).toLowerCase() : 'starter';
+    const planKey = (bodyPlanKey && String(bodyPlanKey).trim()) ? String(bodyPlanKey).trim().toLowerCase() : DEFAULT_PLAN_KEY;
+    const plan = await PlanCatalog.findOne({ planKey, isActive: true }).lean();
+    if (!plan) {
+        return res.status(400).json({ success: false, message: `Plan "${planKey}" isn't available for new shops` });
+    }
+
+    // How many locations the shop pays for. Without it, the plan's own location limit applies.
+    if (locations != null && !(Number.isInteger(locations) && locations >= 1 && locations <= 500)) {
+        return res.status(400).json({ success: false, message: 'locations must be a whole number from 1 to 500' });
+    }
+    const limitOverrides = locations != null ? { maxLocations: locations } : {};
+    const cycle = billingCycle === 'yearly' ? 'yearly' : 'monthly';
+    const planPrice = plan.priceMetadata?.perLocation ? plan.priceMetadata[cycle] : null;
+    let amount = billingAmount != null && Number(billingAmount) >= 0 ? Number(billingAmount) : null;
+    if (amount === null && planPrice != null) amount = Math.round(planPrice * (locations || 1) * 100) / 100;
 
     const tenantUrl = body.tenantUrl
         ? String(body.tenantUrl).trim()
@@ -222,8 +239,8 @@ exports.createTenant = asyncHandler(async (req, res) => {
         phone: contactPhoneVal,
         billingAddress: (billingAddress || '').trim(),
         billingEmail: (billingEmail || '').trim().toLowerCase(),
-        billingAmount: billingAmount != null && Number(billingAmount) >= 0 ? Number(billingAmount) : null,
-        billingCycle: billingCycle === 'yearly' ? 'yearly' : 'monthly',
+        billingAmount: amount,
+        billingCycle: cycle,
         currency: (currency || 'GBP').trim() || 'GBP',
         status: 'active'
     };
@@ -232,7 +249,7 @@ exports.createTenant = asyncHandler(async (req, res) => {
     const now = new Date();
     await TenantSubscription.findOneAndUpdate(
         { tenantId },
-        { $set: { tenantId, planKey, overrides: { features: {}, limits: {} }, startDate: now, updatedAtUtc: now } },
+        { $set: { tenantId, planKey, overrides: { features: {}, limits: limitOverrides }, startDate: now, updatedAtUtc: now } },
         { upsert: true }
     );
 

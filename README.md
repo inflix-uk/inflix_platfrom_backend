@@ -18,6 +18,7 @@ Copy `.env.example` to `.env` and set:
 - `npm run dev` – Start with nodemon.
 - `npm run start` – Production.
 - `npm run seed:entitlements` – Seed FeatureCatalog, LimitCatalog, PlanCatalog.
+- `npm run plans:single` – Add the single per-location plan and stop offering the old plans to new shops. Shops on an old plan keep it. Previews by default; add `-- --apply` to make the change.
 - `npm run seed:platform-admin` – Create/update platform admin:  
   `node src/seeders/seedPlatformAdmin.js --email you@example.com --password "YourPass1!"`
 
